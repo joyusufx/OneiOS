@@ -62,6 +62,7 @@ void ngl_log_service(unsigned service);  /* the accelerator the kernel's text ro
 struct ngl_ctx;
 bool ngl_init(void);                                    /* the screen; false: none */
 struct ngl_ctx *ngl_create(int api, struct ngl_ctx *share);    /* GLES 2 or 3 */
+int ngl_ctx_api(const struct ngl_ctx *c);                /* the version the screen gave: 2 when it refused 3 */
 bool ngl_make_current(struct ngl_ctx *c);               /* surfaceless; NULL releases */
 void ngl_destroy(struct ngl_ctx *c);
 void ngl_ctx_flush(struct ngl_ctx *c);                  /* st_context_flush: the work so far to the driver */

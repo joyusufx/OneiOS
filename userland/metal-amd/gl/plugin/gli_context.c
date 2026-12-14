@@ -105,7 +105,7 @@ ngl_gli_new(int api, void *shared)
 	struct ngl_ctx *ctx = ngl_create(api, lead ? lead->ctx : NULL);
 	if (ctx != NULL) {
 		g->rctx = g;
-		g->api = (unsigned)api;
+		g->api = ngl_ctx_api(ctx);  /* what the screen gave, not what was asked: ngl_create settles for ES 2.0 */
 		g->ctx = ctx;
 		g->st = st;
 		g->shared = shared;

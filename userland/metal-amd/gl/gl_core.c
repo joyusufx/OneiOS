@@ -227,6 +227,43 @@ ngl_screen_name(void)
 	return s ? s->get_name(s) : "none";
 }
 
+/* What a GLES 3.0 context was refused on: ARB_ES3_compatibility's requirements (st_extensions.c)
+ * and the version the screen actually reaches, so a phone's log names the missing thing. */
+static void
+ngl_es3_why(char *buf, size_t n, unsigned version)
+{
+	static const enum pipe_format formats[] = {
+		PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_R16_UNORM,
+		PIPE_FORMAT_R16G16_UNORM, PIPE_FORMAT_R16_SNORM, PIPE_FORMAT_R16G16_SNORM,
+	};
+	const size_t count = sizeof(formats) / sizeof(formats[0]);
+	char etc2[sizeof(formats) / sizeof(formats[0]) + 1];
+	struct pipe_screen *s = ngl_screen();
+
+	if (s == NULL) {
+		snprintf(buf, n, "no screen");
+		return;
+	}
+	for (size_t i = 0; i < count; i++) {
+		etc2[i] = s->is_format_supported(s, formats[i], PIPE_TEXTURE_2D, 0, 0,
+		                                 PIPE_BIND_SAMPLER_VIEW) ? '1' : '0';
+	}
+	etc2[count] = '\0';
+	snprintf(buf, n, "context ES %u, GLSL %u, ESSL %u, vertex samplers %u, ETC2 %s",
+	         version, s->caps.glsl_feature_level, s->caps.essl_feature_level,
+	         s->shader_caps[MESA_SHADER_VERTEX].max_texture_samplers, etc2);
+}
+
+/* oneios-gl-es2=0 keeps a process on CoreAnimation's CPU renderer instead of settling for ES 2.0
+ * when the screen cannot make an ES 3.0 context. */
+static bool
+ngl_es2_fallback(void)
+{
+	unsigned v = 1;
+	ngl_boot_arg("oneios-gl-es2", &v);
+	return v != 0;
+}
+
 struct ngl_ctx *
 ngl_create(int api, struct ngl_ctx *share)
 {
@@ -245,6 +282,22 @@ ngl_create(int api, struct ngl_ctx *share)
 		attribs.minor = 0;              /* a driver without ES 3.1 */
 		st = st_api_create_context(fscreen, &attribs, &err, share ? share->st : NULL);
 	}
+	if (st == NULL && attribs.major == 3 && ngl_es2_fallback() &&
+	    (share == NULL || share->api <= 2)) {
+		/* The screen has no ES 3.0: settle for ES 2.0 rather than leave the process on
+		 * CoreAnimation's CPU renderer, and say what the screen lacks. A sharing group
+		 * that already holds an ES 3.0 context is left alone. */
+		const enum st_context_error why_err = err;
+		attribs.major = 2;
+		attribs.minor = 0;
+		err = ST_CONTEXT_SUCCESS;
+		st = st_api_create_context(fscreen, &attribs, &err, share ? share->st : NULL);
+		if (st != NULL) {
+			char why[200];
+			ngl_es3_why(why, sizeof(why), st->ctx->Version);
+			ngl_logc('W', "CTX", "GLES 3 refused (%d), GLES 2.0 in use: %s", why_err, why);
+		}
+	}
 	if (st == NULL) {
 		ngl_logc('E', "CTX", "GLES %d.%d context failed: %d", attribs.major, attribs.minor, err);
 		return NULL;
@@ -258,6 +311,12 @@ ngl_create(int api, struct ngl_ctx *share)
 	c->api = attribs.major;
 	st->frontend_context = c;
 	return c;
+}
+
+int
+ngl_ctx_api(const struct ngl_ctx *c)
+{
+	return c != NULL ? (int)c->api : 0;
 }
 
 bool
@@ -320,14 +379,24 @@ shader(GLenum type, const char *src)
 	return s;
 }
 
+/* The triangle's shaders for the version this context really is: an ES 2.0 context (the screen refused
+ * ES 3.0, ngl_create) has no #version 300 es and no layout(location), and writes gl_FragColor. */
 static GLuint
-red_program(void)
+red_program(int api)
 {
 	GLuint prog = glCreateProgram();
-	glAttachShader(prog, shader(GL_VERTEX_SHADER,
-	    "#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n"));
-	glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
-	    "#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main() { c = vec4(1.0, 0.0, 0.0, 1.0); }\n"));
+	if (api >= 3) {
+		glAttachShader(prog, shader(GL_VERTEX_SHADER,
+		    "#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n"));
+		glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
+		    "#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main() { c = vec4(1.0, 0.0, 0.0, 1.0); }\n"));
+	} else {
+		glAttachShader(prog, shader(GL_VERTEX_SHADER,
+		    "#version 100\nattribute vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n"));
+		glAttachShader(prog, shader(GL_FRAGMENT_SHADER,
+		    "#version 100\nprecision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }\n"));
+		glBindAttribLocation(prog, 0, "p");  /* draw_test_frame's attribute 0: ES 2.0 has no layout(location) */
+	}
 	glLinkProgram(prog);
 	return prog;
 }
@@ -364,17 +433,23 @@ ngl_selftest(void)
 		return false;
 	}
 	double t_ctx = ms_now() - t0;
+	const int api = c->api;  /* 2 when the screen refused ES 3.0 and ngl_create settled for ES 2.0 */
 	ngl_logc('I', "TEST", "GL_VERSION %s / GL_RENDERER %s / GLSL %s", glGetString(GL_VERSION),
 	    glGetString(GL_RENDERER), glGetString(GL_SHADING_LANGUAGE_VERSION));
 	GLuint tex, fbo;
 	glGenTextures(1, &tex);
 	glBindTexture(GL_TEXTURE_2D, tex);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 256);
+	if (api >= 3) {
+		glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 256, 256);
+	} else {
+		/* ES 2.0: no glTexStorage2D, no sized internal formats */
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	}
 	glGenFramebuffers(1, &fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 	GLenum fbs = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-	GLuint prog = red_program();
+	GLuint prog = red_program(api);
 	GLint linked = 0;
 	glGetProgramiv(prog, GL_LINK_STATUS, &linked);
 	double t1 = ms_now();
@@ -423,7 +498,7 @@ ngl_surface_selftest(IOSurfaceRef s)
 	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
 	GLenum fbs = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-	GLuint prog = red_program();
+	GLuint prog = red_program(ngl_ctx_api(g->ctx));
 	draw_test_frame(prog);
 	ngl_surf_note_write(g->st);
 	ngl_flush();
