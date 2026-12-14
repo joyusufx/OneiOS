@@ -1,8 +1,18 @@
 name: queue-probe
-on: push:
-  branches: [a56-gl-fix]
+on:
+  push:
+    branches: [a56-gl-fix]
+  workflow_dispatch:
 jobs:
-  probe:
+  ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "runner up at $(date -u)"
+      - run: echo "ubuntu up $(date -u)"
+  macos-latest:
+    runs-on: macos-latest
+    steps:
+      - run: echo "macos-latest up $(date -u)" && sw_vers
+  macos-14:
+    runs-on: macos-14
+    steps:
+      - run: echo "macos-14 up $(date -u)" && sw_vers
