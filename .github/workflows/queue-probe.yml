@@ -1,0 +1,8 @@
+name: queue-probe
+on: push:
+  branches: [a56-gl-fix]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "runner up at $(date -u)"
