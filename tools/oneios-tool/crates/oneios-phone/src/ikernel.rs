@@ -127,8 +127,11 @@ pub fn ipsw_target(name: &str) -> Result<&'static IpswTarget> {
         other => bail!("--device {other}: s24-ultra or a56"),
     }
 }
-/// The default models: the Galaxy S24 Ultra (SM-S928B, SM-S928U, ...).
-const DEFAULT_MODELS: &str = "SM-S928";
+/// The default models: the Galaxy S24 Ultra (SM-S928B, SM-S928U, ...) and the Galaxy A56 (SM-A566B, SM-A566E,
+/// the Xclipse 540 port: docs/a56.md).
+const DEFAULT_MODELS: &str = "SM-S928,SM-A566";
+/// The S24 Ultra on its own, for what only it has (the SM-S928 camera baseline).
+const S24_ULTRA_MODEL: &str = "SM-S928";
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CameraLenses {
@@ -701,10 +704,15 @@ pub fn boot_script(opts: &RunOpts, gpu: bool, extra: &[String]) -> Result<String
     let mut gpu_args = String::new();
     if gpu {
         s += "G=$I/gpu\n";
-        s += "[ -x \"$G/bin/gpu-host\" ] || { echo '@@REFUSED no gpu/bin/gpu-host: stage a build with the GPU host (build ikernel gpu)'; exit 3; }\n";
+        // iDroid's C++ gpu-host (build ikernel gpu: the Turnip driver parts set) when it is staged, else the Rust
+        // port bin/ikernel-gpuhost that build ikernel stages. On the A56 (Xclipse 540, no KGSL) the C++ host's
+        // Turnip driver cannot drive the GPU and the Rust port's device-driver path is the one that runs, so a
+        // build of bin/ alone boots with the GPU there (docs/a56.md).
+        s += "H=$G/bin/gpu-host; [ -x \"$H\" ] || H=$I/bin/ikernel-gpuhost\n";
+        s += "[ -x \"$H\" ] || { echo '@@REFUSED no gpu/bin/gpu-host or bin/ikernel-gpuhost: stage a build with the GPU host (build ikernel gpu)'; exit 3; }\n";
         s += "mkdir -p \"$G/tmp\"; rm -f \"$G/host.log\"\n";
         let host = in_cgroup(&format!(
-            "{BB} setsid env HOME=$G TMPDIR=$G/tmp $G/bin/gpu-host -v {GPU_SOCKET}",
+            "{BB} setsid env HOME=$G TMPDIR=$G/tmp \"$H\" -v {GPU_SOCKET}",
             BB = crate::adb::BUSYBOX
         ));
         s += &format!("(cd \"$G\" && {host} > \"$G/host.log\" 2>&1 < /dev/null &)\n");
@@ -829,7 +837,7 @@ dmesg 2>/dev/null | awk '
 
 pub fn status_script() -> String {
     let mut s = format!("I={IK_DIR}; CG={CGROUP}\n");
-    s += "for f in bin/ikernel bin/ikernel-ref bin/fwprep gpu/bin/gpu-host; do if [ -f \"$I/$f\" ]; then echo \"@@FILE $f $(sha256sum < \"$I/$f\" | cut -c1-16)\"; else echo \"@@FILE $f missing\"; fi; done\n";
+    s += "for f in bin/ikernel bin/ikernel-ref bin/ikernel-gpuhost bin/fwprep gpu/bin/gpu-host; do if [ -f \"$I/$f\" ]; then echo \"@@FILE $f $(sha256sum < \"$I/$f\" | cut -c1-16)\"; else echo \"@@FILE $f missing\"; fi; done\n";
     s += "if [ -e \"$I/root/sbin/launchd\" ]; then echo '@@ROOT made'; elif [ -d \"$I/root\" ]; then echo '@@ROOT partial'; else echo '@@ROOT none'; fi\n";
     s += "[ ! -f \"$I/prepare.pid\" ] || { p=$(cat \"$I/prepare.pid\"); if [ -n \"$p\" ] && [ -d /proc/$p ]; then echo \"@@PREPARE running $p\"; else echo \"@@PREPARE $(tail -n 1 \"$I/logs/prepare-root.log\" 2>/dev/null)\"; fi; }\n";
     s += "echo \"@@PROCS $(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || echo 0)\"\n";
@@ -2242,7 +2250,7 @@ fn camera_lens_map(
     mode: CameraLenses,
     inventory: Option<&str>,
 ) -> Result<std::collections::HashMap<String, oneios_fwprep::camera::CameraLens>> {
-    let s24 = model.starts_with(DEFAULT_MODELS);
+    let s24 = model.starts_with(S24_ULTRA_MODEL);
     if mode == CameraLenses::S24 || (mode == CameraLenses::Auto && inventory.is_none() && s24) {
         if !s24 {
             bail!("--camera-lenses s24 requires an SM-S928");
@@ -3041,6 +3049,18 @@ mod tests {
     }
 
     #[test]
+    fn the_a56_is_allowed_by_default() {
+        // The port's other phone: an A56 connects and boots with no ONEIOS_IKERNEL_MODELS set (docs/a56.md).
+        assert!(model_allowed("SM-A566B", DEFAULT_MODELS));
+        assert!(model_allowed("SM-A566E", DEFAULT_MODELS));
+        assert!(model_allowed("SM-S928B", DEFAULT_MODELS));
+        assert!(!model_allowed("SM-S918B", DEFAULT_MODELS));
+        // The S24 Ultra's camera baseline keeps a constant of its own, so the A56 never takes it.
+        assert_eq!(S24_ULTRA_MODEL, "SM-S928");
+        assert_ne!(DEFAULT_MODELS, S24_ULTRA_MODEL);
+    }
+
+    #[test]
     fn log_names() {
         assert_eq!(log_name("boot").unwrap(), "ikernel");
         assert_eq!(log_name("prepare").unwrap(), "ikernel-prepare");
@@ -3080,7 +3100,9 @@ mod tests {
         }
         let g = boot_script(&RunOpts { reference: true, log: None }, true, &[]).unwrap();
         assert!(g.contains("--gpu @oneios-ikernel-gpu --gpu-not cameracaptured"));
-        assert!(g.contains("gpu-host -v @oneios-ikernel-gpu"));
+        // The C++ gpu-host when it is staged, the Rust port bin/ikernel-gpuhost else: an A56 build of bin/ boots.
+        assert!(g.contains("H=$G/bin/gpu-host; [ -x \"$H\" ] || H=$I/bin/ikernel-gpuhost"));
+        assert!(g.contains("\"$H\" -v @oneios-ikernel-gpu"));
         assert!(boot_script(&RunOpts::default(), false, &["a;b".into()]).is_err());
     }
 
