@@ -7,7 +7,9 @@
 # The kernel collection beside it (kernel.kc) is the exception: OneiOS's hosted XNU prelinked with the iPhone18,2
 # 24A446 kexts, the only collection there is (the 16.5 userland on it is the other A56 fork's result, docs/a56.md).
 # So Make iOS image needs the 24A446 kernelcache as well (the app's Update the kernel, kb/kernelcache.macho): this
-# profile has no kernelcache member.
+# profile has no kernelcache member. The native runtime (the Rust ikernel, xnuhost --mode ikernel) needs no collection
+# and no member beyond the three its `phone ikernel prepare-root --device a56` downloads: this same D22AP device tree,
+# the Cryptex1,SystemOS image and the OS image (fwprep's iPhone10,3 set, docs/a56.md "The native runtime on 16.5").
 #
 # Every pin below was read on 2026-11-23 from Apple's own data:
 #   - the IPSW's URL, size and SHA-256: https://api.ipsw.me/v4/ipsw/iPhone10,3/20F66 (the same file for iPhone10,6)

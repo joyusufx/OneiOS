@@ -38,7 +38,11 @@ pub const PHONE_V54_DEVICE: &str = "iPhone18,2";
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
 
 /// A device's firmware: its IPSW and the members of it `install` reads. A watch has no OS
-/// cryptex: its shared cache is on the System volume.
+/// cryptex: its shared cache is on the System volume. `cache_on_system` marks the other way a
+/// cache stays there: iOS before 17 still loads the System volume's cache beside the cryptex
+/// (16.5's is mounted at private/preboot/Cryptexes/OS; only its RSR content is read from it).
+/// `cryptex_stored` says the cryptex member can be read in place (AEA members are stored; the
+/// 16.5 dmgs are deflate-compressed, so only the download path inflates them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareSet {
     pub ipsw_size: u64,
@@ -46,8 +50,10 @@ pub struct FirmwareSet {
     pub system_size: u64,
     pub cryptex_image: &'static str,
     pub cryptex_size: u64,
+    pub cryptex_stored: bool,
     pub device_tree: &'static str,
     pub device_tree_size: u64,
+    pub cache_on_system: bool,
 }
 
 pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
@@ -60,6 +66,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             cryptex_size: CRYPTEX_SIZE,
             device_tree: DEVICE_TREE,
             device_tree_size: DEVICE_TREE_SIZE,
+            cache_on_system: false,
+            cryptex_stored: true,
         }),
         // iPhone 17 Pro Max (V54AP): iOS 27.2.1 (24B156), OneiOS's S24 Ultra target.
         PHONE_V54_DEVICE => Some(FirmwareSet {
@@ -70,6 +78,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             cryptex_size: 2_415_919_104,
             device_tree: "DeviceTree.v54ap.im4p",
             device_tree_size: 68_474,
+            cache_on_system: false,
+            cryptex_stored: true,
         }),
         "Watch7,1" => Some(FirmwareSet {
             ipsw_size: 5_578_255_034,
@@ -79,6 +89,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             cryptex_size: 0,
             device_tree: "DeviceTree.n207sap.im4p",
             device_tree_size: 39_613,
+            cryptex_stored: true,
+            cache_on_system: false,
         }),
         // MacBook Air (M1): macOS 27.2.1 (26B131).
         MAC_DEVICE => Some(FirmwareSet {
@@ -89,6 +101,8 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             cryptex_size: 2_415_919_104,
             device_tree: "DeviceTree.j313ap.im4p",
             device_tree_size: 43_208,
+            cryptex_stored: true,
+            cache_on_system: false,
         }),
         // iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
         "iPad14,1" => Some(FirmwareSet {
@@ -99,6 +113,24 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             cryptex_size: 2_415_919_104,
             device_tree: "DeviceTree.j310ap.im4p",
             device_tree_size: 40_079,
+            cryptex_stored: true,
+            cache_on_system: false,
+        }),
+        // iPhone X (D22AP, T8015): iOS 16.5 (20F66), OneiOS's Galaxy A56 target
+        // (profiles/ios-16.5-a56.toml, docs/a56.md). 16.5's images are plain UDIF dmgs, not
+        // .aea, and the SystemOS member is deflate-compressed in the IPSW (its OS member is
+        // stored). Pins: the IPSW's ZIP directory, 2026-12-15; the device tree's SHA-384 is
+        // Apple's BuildManifest d22ap identity digest (verified against the fetched member).
+        "iPhone10,3" => Some(FirmwareSet {
+            ipsw_size: 6_165_698_198,
+            system_image: "096-04088-077.dmg",
+            system_size: 4_728_546_953,
+            cryptex_image: "096-04666-078.dmg",
+            cryptex_size: 2_726_297_600,
+            device_tree: "DeviceTree.d22ap.im4p",
+            device_tree_size: 33_694,
+            cache_on_system: true,
+            cryptex_stored: false,
         }),
         _ => None,
     }
@@ -110,7 +142,7 @@ impl FirmwareSet {
     pub fn members<'a>(&self, tree_member_name: &'a str) -> Vec<IpswMember<'a>> {
         let mut out = vec![IpswMember { name: tree_member_name, size: self.device_tree_size, stored: false }];
         if !self.cryptex_image.is_empty() {
-            out.push(IpswMember { name: self.cryptex_image, size: self.cryptex_size, stored: true });
+            out.push(IpswMember { name: self.cryptex_image, size: self.cryptex_size, stored: self.cryptex_stored });
         }
         out.push(IpswMember { name: self.system_image, size: self.system_size, stored: true });
         out
@@ -297,7 +329,7 @@ pub fn install(args: &[String]) -> Result<()> {
 
     // The System volume, with what restore leaves of the Data volume under private/var.
     step("system");
-    let system_cache = if fw.cryptex_image.is_empty() { IOS_CACHE_DIR } else { "" };
+    let system_cache = if fw.cache_on_system || fw.cryptex_image.is_empty() { IOS_CACHE_DIR } else { "" };
     {
         let im = open(fw.system_image, "os.img")?;
         extract(&im, "", root, install_options(root, true, system_cache), Some(&progress_bytes))
@@ -318,7 +350,10 @@ pub fn install(args: &[String]) -> Result<()> {
         extract(&im, "", &cryptex_root, install_options(&cryptex_root, false, cryptex_cache), Some(&progress_bytes))
             .map_err(|err| err.wrap("OS cryptex"))?;
         drop(im);
-        cache_dir = cryptex_root.join(cryptex_cache);
+        // The cache dyld loads: in the cryptex from iOS 17; on the System volume before it.
+        if !fw.cache_on_system {
+            cache_dir = cryptex_root.join(cryptex_cache);
+        }
         if device == MAC_DEVICE {
             let link_dir = root.join("System/Cryptexes");
             mkdir_all(&link_dir, 0o755)?;
@@ -404,6 +439,30 @@ mod tests {
         assert!(firmware_for(MAC_DEVICE).is_some());
         assert!(firmware_for("iPad14,1").is_some());
         assert!(firmware_for("Unknown1,1").is_none());
+
+        // iPhone X (D22AP): iOS 16.5 (20F66), the Galaxy A56 target. Its pins came from the IPSW's
+        // ZIP directory (2026-12-15); the device tree's SHA-384 is Apple's BuildManifest d22ap
+        // identity digest, checked against the fetched member. The images are plain dmgs (no AEA);
+        // the OS member is stored, the SystemOS member is deflate-compressed. 16.5 still loads the
+        // System volume's dyld cache: the cryptex is extracted for its RSR content only.
+        let a56 = firmware_for("iPhone10,3").unwrap();
+        assert_eq!(a56.ipsw_size, 6_165_698_198);
+        assert_eq!(a56.system_image, "096-04088-077.dmg");
+        assert_eq!(a56.system_size, 4_728_546_953);
+        assert_eq!(a56.cryptex_image, "096-04666-078.dmg");
+        assert_eq!(a56.cryptex_size, 2_726_297_600);
+        assert_eq!(a56.device_tree, "DeviceTree.d22ap.im4p");
+        assert_eq!(a56.device_tree_size, 33_694);
+        assert!(a56.cache_on_system);
+        let a56_tree = format!("{DEVICE_TREE_DIR}{}", a56.device_tree);
+        let a56_members = a56.members(&a56_tree);
+        assert_eq!(a56_members.len(), 3);
+        assert_eq!(a56_members[0].name, "Firmware/all_flash/DeviceTree.d22ap.im4p");
+        assert!(!a56_members[0].stored);
+        assert_eq!(a56_members[1].name, "096-04666-078.dmg");
+        assert!(!a56_members[1].stored);
+        assert_eq!(a56_members[2].name, "096-04088-077.dmg");
+        assert!(a56_members[2].stored);
     }
 
     #[test]

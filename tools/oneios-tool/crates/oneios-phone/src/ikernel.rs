@@ -88,9 +88,45 @@ const PHONE_TOOL: &str = "/data/local/tmp/oneios/runtime/bin/oneios-tool";
 /// iDroid's firmware (app/src/dev/idroid/panel/Device.java, PHONE; tools/fwprep/install.go, `firmwares`).
 pub const IPSW_URL: &str = "https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw";
 pub const IPSW_DEVICE: &str = "iPhone14,7";
-/// The IPSW members `fwprep install` reads, by the names it opens them under.
+
+/// The members `prepare-root` downloads and `fwprep install` reads: the device tree first; the images are read
+/// in place, so they must be stored, not compressed.
 pub const IPSW_MEMBERS: [&str; 3] =
     ["Firmware/all_flash/DeviceTree.d27ap.im4p", "141-09773-235.dmg.aea", "141-10327-223.dmg.aea"];
+
+/// The phone that donates the guest root: which of its restore files, its members, and the device fwprep is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpswTarget {
+    pub device: &'static str,
+    pub default_url: &'static str,
+    pub members: [&'static str; 3],
+}
+
+/// The S24 Ultra's own iPhone (iPhone14,7, D27AP): iOS 27.2.1 (24B156), the native runtime's default target.
+pub const S24_ULTRA_IPSW: IpswTarget = IpswTarget { device: IPSW_DEVICE, default_url: IPSW_URL, members: IPSW_MEMBERS };
+
+/// The Galaxy A56's target (profiles/ios-16.5-a56.toml, docs/a56.md): the iPhone X restore file (iPhone10,3 and
+/// iPhone10,6, D22AP, T8015) at iOS 16.5 (20F66). Members: the D22AP device tree, the Cryptex1,SystemOS and the
+/// OS image (their pins are fwprep's iPhone10,3 FirmwareSet; 16.5's OS member is stored, its SystemOS is
+/// deflate-compressed, so the download path inflates it and fwprep's -local-ipsw reports it).
+pub const A56_IPSW: IpswTarget = IpswTarget {
+    device: "iPhone10,3",
+    default_url: "https://updates.cdn-apple.com/2023SpringFCS/fullrestores/032-85130/6AB0D10A-8AF9-4F6C-8CF5-A1B315CABE88/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw",
+    members: [
+        "Firmware/all_flash/DeviceTree.d22ap.im4p",
+        "096-04666-078.dmg",
+        "096-04088-077.dmg",
+    ],
+};
+
+/// The target a `--device` name picks.
+pub fn ipsw_target(name: &str) -> Result<&'static IpswTarget> {
+    match name {
+        "s24-ultra" | "galaxy-s24-ultra" => Ok(&S24_ULTRA_IPSW),
+        "a56" | "galaxy-a56" => Ok(&A56_IPSW),
+        other => bail!("--device {other}: s24-ultra or a56"),
+    }
+}
 /// The default models: the Galaxy S24 Ultra (SM-S928B, SM-S928U, ...).
 const DEFAULT_MODELS: &str = "SM-S928";
 
@@ -128,8 +164,13 @@ pub enum Command {
     /// Make the iOS root on the phone: download iDroid's IPSW members there and run fwprep install (detached; follow
     /// it with `phone ikernel log --file prepare --follow`)
     PrepareRoot {
-        /// An https URL of the IPSW (default: iPhone14,7 iOS 27.2.1 24B156, iDroid's), or the path of a whole IPSW
-        /// already on the phone (read in place with fwprep's -local-ipsw)
+        /// The phone whose restore file donates the root: s24-ultra (default) or a56 (the iPhone X file at
+        /// iOS 16.5, profiles/ios-16.5-a56.toml)
+        #[arg(long, default_value = "s24-ultra")]
+        device: String,
+        /// An https URL of the IPSW (default: the device's, iPhone14,7 iOS 27.2.1 24B156 for s24-ultra,
+        /// iPhone10,3 iOS 16.5 20F66 for a56), or the path of a whole IPSW already on the phone (read in place
+        /// with fwprep's -local-ipsw)
         #[arg(long, value_name = "URL|PHONE_PATH")]
         ipsw: Option<String>,
         /// Run fwprep's ikernel steps with the Rust port instead of the C++ reference
@@ -858,9 +899,9 @@ pub enum Ipsw {
     OnPhone(String),
 }
 
-pub fn parse_ipsw(given: Option<&str>) -> Result<Ipsw> {
+pub fn parse_ipsw(given: Option<&str>, target: &IpswTarget) -> Result<Ipsw> {
     match given {
-        None => Ok(Ipsw::Url(IPSW_URL.to_string())),
+        None => Ok(Ipsw::Url(target.default_url.to_string())),
         Some(u) if u.starts_with("https://") => {
             if u.bytes().any(|b| b == b'\'' || b.is_ascii_whitespace() || b.is_ascii_control()) {
                 bail!("--ipsw: the URL has a quote or a space");
@@ -880,7 +921,7 @@ pub fn parse_ipsw(given: Option<&str>) -> Result<Ipsw> {
 /// The detached script that makes the root (written to ikernel/prepare-root.sh, its output logs/prepare-root.log):
 /// the members downloaded (resumable), `fwprep install`, the downloaded members removed. Ends with `@@DONE` or
 /// `@@FAILED step`.
-pub fn prepare_root_script(ipsw: &Ipsw, rust: bool) -> String {
+pub fn prepare_root_script(ipsw: &Ipsw, target: &IpswTarget, rust: bool) -> String {
     let ik = flavor(!rust);
     let mut s = format!("I={IK_DIR}; IK=$I/bin/{ik}; FW=$I/fw; T={PHONE_TOOL}\n");
     s += "fail() { echo \"@@FAILED $1\"; rm -f \"$I/prepare.pid\"; exit 1; }\n";
@@ -890,12 +931,12 @@ pub fn prepare_root_script(ipsw: &Ipsw, rust: bool) -> String {
             s += "echo '@@STEP download (three IPSW members, resumable: run prepare-root again after a stop)'\n";
             s += &format!(
                 "\"$T\" remotezip get '{url}' \"$FW\" -j 8 {} || fail download\n",
-                IPSW_MEMBERS.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(" ")
+                target.members.iter().map(|m| format!("'{m}'")).collect::<Vec<_>>().join(" ")
             );
-            s += &format!("echo '@@STEP install' && \"$I/bin/fwprep\" install -firmware \"$FW\" -root \"$I/root\" -ikernel \"$IK\" -device {IPSW_DEVICE} || fail install\n");
+            s += &format!("echo '@@STEP install' && \"$I/bin/fwprep\" install -firmware \"$FW\" -root \"$I/root\" -ikernel \"$IK\" -device {} || fail install\n", target.device);
         }
         Ipsw::OnPhone(path) => {
-            s += &format!("echo '@@STEP install (local IPSW {path})' && \"$I/bin/fwprep\" install -local-ipsw -firmware \"$FW\" -root \"$I/root\" -ikernel \"$IK\" -device {IPSW_DEVICE} < '{path}' || fail install\n");
+            s += &format!("echo '@@STEP install (local IPSW {path})' && \"$I/bin/fwprep\" install -local-ipsw -firmware \"$FW\" -root \"$I/root\" -ikernel \"$IK\" -device {} < '{path}' || fail install\n", target.device);
         }
     }
     s += "rm -rf \"$FW\"\n";
@@ -939,10 +980,18 @@ pub fn prepare_start_script(script: &str, min_free_gb: u64, force: bool, url: bo
     s
 }
 
-pub fn prepare_root(adb: &Adb, ipsw: Option<&str>, rust: bool, min_free_gb: u64, force: bool) -> Result<()> {
-    let ipsw = parse_ipsw(ipsw)?;
+pub fn prepare_root(
+    adb: &Adb,
+    ipsw: Option<&str>,
+    target_name: &str,
+    rust: bool,
+    min_free_gb: u64,
+    force: bool,
+) -> Result<()> {
+    let target = ipsw_target(target_name)?;
+    let ipsw = parse_ipsw(ipsw, target)?;
     adb.refuse_in_session()?;
-    let script = prepare_root_script(&ipsw, rust);
+    let script = prepare_root_script(&ipsw, target, rust);
     let r = adb.root(&prepare_start_script(&script, min_free_gb, force, matches!(ipsw, Ipsw::Url(_))))?;
     let out = format!("{}{}", r.out, r.err);
     if let Some(why) = refused(&out) {
@@ -1774,8 +1823,8 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::Netbench { from } => netbench::run(&adb, &from).map(|_| 0),
         Command::Backup { out } => backup::run(&adb, &out).map(|_| 0),
         Command::Home { bundles } => home::run(&adb, &bundles).map(|_| 0),
-        Command::PrepareRoot { ipsw, rust, min_free_gb, force } => {
-            prepare_root(&adb, ipsw.as_deref(), rust, min_free_gb, force).map(|_| 0)
+        Command::PrepareRoot { device, ipsw, rust, min_free_gb, force } => {
+            prepare_root(&adb, ipsw.as_deref(), &device, rust, min_free_gb, force).map(|_| 0)
         }
         Command::Run { opts, timeout, program } => run(&adb, &opts, &program, timeout),
         Command::Boot { opts, gpu, extra } => boot(&adb, &opts, gpu, &extra).map(|_| 0),
@@ -3048,21 +3097,33 @@ mod tests {
 
     #[test]
     fn ipsw_sources() {
-        assert_eq!(parse_ipsw(None).unwrap(), Ipsw::Url(IPSW_URL.into()));
-        assert_eq!(parse_ipsw(Some("/sdcard/x.ipsw")).unwrap(), Ipsw::OnPhone("/sdcard/x.ipsw".into()));
-        assert!(parse_ipsw(Some("x.ipsw")).is_err());
-        assert!(parse_ipsw(Some("https://a/b c")).is_err());
-        assert!(parse_ipsw(Some("/sdcard/a b")).is_err());
-        let s = prepare_root_script(&Ipsw::Url(IPSW_URL.into()), false);
+        assert_eq!(parse_ipsw(None, &S24_ULTRA_IPSW).unwrap(), Ipsw::Url(IPSW_URL.into()));
+        assert_eq!(parse_ipsw(None, &A56_IPSW).unwrap(), Ipsw::Url(A56_IPSW.default_url.to_string()));
+        assert_eq!(
+            parse_ipsw(Some("/sdcard/x.ipsw"), &S24_ULTRA_IPSW).unwrap(),
+            Ipsw::OnPhone("/sdcard/x.ipsw".into())
+        );
+        assert!(parse_ipsw(Some("x.ipsw"), &S24_ULTRA_IPSW).is_err());
+        assert!(parse_ipsw(Some("https://a/b c"), &S24_ULTRA_IPSW).is_err());
+        assert!(parse_ipsw(Some("/sdcard/a b"), &S24_ULTRA_IPSW).is_err());
+        let s = prepare_root_script(&Ipsw::Url(IPSW_URL.into()), &S24_ULTRA_IPSW, false);
         assert!(s.contains("remotezip get '") && s.contains("'141-10327-223.dmg.aea'"));
         assert!(s.contains("IK=$I/bin/ikernel-ref"));
         assert!(s.contains("install -firmware \"$FW\" -root \"$I/root\" -ikernel \"$IK\" -device iPhone14,7"));
-        let l = prepare_root_script(&Ipsw::OnPhone("/sdcard/x.ipsw".into()), true);
+        // The A56 script downloads and installs the iPhone X file at iOS 16.5 (profiles/ios-16.5-a56.toml).
+        let a = prepare_root_script(&Ipsw::Url(A56_IPSW.default_url.to_string()), &A56_IPSW, true);
+        assert!(a.contains(A56_IPSW.default_url));
+        assert!(a.contains("'Firmware/all_flash/DeviceTree.d22ap.im4p'"));
+        assert!(a.contains("'096-04088-077.dmg'") && a.contains("'096-04666-078.dmg'"));
+        assert!(a.contains("-device iPhone10,3"));
+        assert!(a.contains("IK=$I/bin/ikernel;"));
+        let l = prepare_root_script(&Ipsw::OnPhone("/sdcard/x.ipsw".into()), &S24_ULTRA_IPSW, true);
         assert!(l.contains("-local-ipsw") && l.contains("< '/sdcard/x.ipsw'") && l.contains("IK=$I/bin/ikernel;"));
         let start = prepare_start_script(&s, 40, false, true);
         assert!(start.contains("-ge 40000000"));
         assert!(start.contains("the root is made already"));
         assert!(prepare_start_script(&s, 40, true, true).contains("rm -rf \"$I/root\""));
+        assert!(ipsw_target("a56").is_ok() && ipsw_target("s24-ultra").is_ok() && ipsw_target("pixel").is_err());
     }
 
     #[test]
