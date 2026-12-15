@@ -5,10 +5,12 @@
 //! the dyld shared cache, generates the IOKit registry, and prepares the Data volume.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha384};
 
 use crate::cache::{discard_cache_file, host_options, is_cache_file_name, patch_cache, prepare_cache_file};
 use crate::data::prepare_data;
@@ -20,7 +22,9 @@ use crate::localfd::receive_firmware_fd;
 use crate::localipsw::{open_local_ipsw, IpswMember, LocalIpsw};
 use crate::macos::prepare_macos_data;
 use crate::registry::install_registry;
-use crate::util::{errno_text, errorf, mkdir_all, remove, remove_all, symlink, write_file, Error, Result};
+use crate::util::{
+    errno_text, errorf, hex, mkdir_all, p, path_err, remove, remove_all, symlink, write_file, Error, Result,
+};
 
 // The IPSW and the members of it the app downloads, with their sizes unpacked: as in
 // FirmwareDownload.java, which changes with them (it has the device tree's packed size).
@@ -33,6 +37,14 @@ pub const DEVICE_TREE: &str = "DeviceTree.d27ap.im4p";
 pub const DEVICE_TREE_DIR: &str = "Firmware/all_flash/";
 pub const DEVICE_TREE_SIZE: u64 = 51_568;
 
+/// Apple's `BuildManifest.plist` digest of `Firmware/all_flash/DeviceTree.d22ap.im4p` in
+/// `iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw`: its d22ap "Customer Erase Install (IPSW)"
+/// identity (the "Customer Upgrade Install (IPSW)" one records the same). `install` checks the
+/// member it staged against it. testdata/20F66-d22ap-devicetree.sha384 keeps the manifest's record
+/// and docs/a56.md has the command that re-derives it from the restore file.
+pub const D22AP_DEVICE_TREE_SHA384: &str =
+    "d1449ee019ffc3cc6aa7e547ed32b7c43e06384b164616c483940788c7a17ca21e1bf4a3ddc164882d7426334b06365f";
+
 pub const PHONE_DEVICE: &str = "iPhone14,7";
 pub const PHONE_V54_DEVICE: &str = "iPhone18,2";
 pub const MAC_DEVICE: &str = "MacBookAir10,1";
@@ -43,6 +55,8 @@ pub const MAC_DEVICE: &str = "MacBookAir10,1";
 /// (16.5's is mounted at private/preboot/Cryptexes/OS; only its RSR content is read from it).
 /// `cryptex_stored` says the cryptex member can be read in place (AEA members are stored; the
 /// 16.5 dmgs are deflate-compressed, so only the download path inflates them).
+/// `device_tree_sha384` is the digest Apple's BuildManifest gives the device tree, where the set
+/// has one pinned: the ZIP directory has sizes and CRC-32, never a digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirmwareSet {
     pub ipsw_size: u64,
@@ -54,6 +68,7 @@ pub struct FirmwareSet {
     pub device_tree: &'static str,
     pub device_tree_size: u64,
     pub cache_on_system: bool,
+    pub device_tree_sha384: Option<&'static str>,
 }
 
 pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
@@ -68,6 +83,7 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: DEVICE_TREE_SIZE,
             cache_on_system: false,
             cryptex_stored: true,
+            device_tree_sha384: None,
         }),
         // iPhone 17 Pro Max (V54AP): iOS 27.2.1 (24B156), OneiOS's S24 Ultra target.
         PHONE_V54_DEVICE => Some(FirmwareSet {
@@ -80,6 +96,7 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: 68_474,
             cache_on_system: false,
             cryptex_stored: true,
+            device_tree_sha384: None,
         }),
         "Watch7,1" => Some(FirmwareSet {
             ipsw_size: 5_578_255_034,
@@ -91,6 +108,7 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: 39_613,
             cryptex_stored: true,
             cache_on_system: false,
+            device_tree_sha384: None,
         }),
         // MacBook Air (M1): macOS 27.2.1 (26B131).
         MAC_DEVICE => Some(FirmwareSet {
@@ -103,6 +121,7 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: 43_208,
             cryptex_stored: true,
             cache_on_system: false,
+            device_tree_sha384: None,
         }),
         // iPad mini (6th generation), Wi-Fi: iPadOS 27.2.1 (24B156), laid out as the phone's.
         "iPad14,1" => Some(FirmwareSet {
@@ -115,12 +134,14 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: 40_079,
             cryptex_stored: true,
             cache_on_system: false,
+            device_tree_sha384: None,
         }),
         // iPhone X (D22AP, T8015): iOS 16.5 (20F66), OneiOS's Galaxy A56 target
         // (profiles/ios-16.5-a56.toml, docs/a56.md). 16.5's images are plain UDIF dmgs, not
         // .aea, and the SystemOS member is deflate-compressed in the IPSW (its OS member is
-        // stored). Pins: the IPSW's ZIP directory, 2026-12-15; the device tree's SHA-384 is
-        // Apple's BuildManifest d22ap identity digest (verified against the fetched member).
+        // stored). Pins: the IPSW's ZIP directory, 2026-12-15, for the sizes; the device tree
+        // also carries Apple's BuildManifest d22ap digest, which `install` checks the member
+        // against (testdata/20F66-d22ap-devicetree.sha384 has the manifest's record).
         "iPhone10,3" => Some(FirmwareSet {
             ipsw_size: 6_165_698_198,
             system_image: "096-04088-077.dmg",
@@ -131,6 +152,7 @@ pub fn firmware_for(device: &str) -> Option<FirmwareSet> {
             device_tree_size: 33_694,
             cache_on_system: true,
             cryptex_stored: false,
+            device_tree_sha384: Some(D22AP_DEVICE_TREE_SHA384),
         }),
         _ => None,
     }
@@ -242,6 +264,31 @@ impl Drop for RemoveOnDrop {
 }
 
 /// Make a root ikernel boots out of the downloaded members (or a local IPSW), in `root`.
+/// The SHA-384 of a file as lowercase hex: the digest form Apple's `BuildManifest.plist` records.
+pub fn file_sha384(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(path_err("open", path))?;
+    let mut hash = Sha384::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(path_err("read", path))?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+/// Check a staged device tree against the digest the firmware set pins for it: a truncated or
+/// wrong member fails the install here, not later as a root the ikernel cannot boot.
+pub fn verify_device_tree(path: &Path, want: &str) -> Result<()> {
+    let got = file_sha384(path)?;
+    if !got.eq_ignore_ascii_case(want) {
+        return Err(errorf!("{}: SHA-384 {got}, not the BuildManifest {want}", p(path)));
+    }
+    Ok(())
+}
+
 pub fn install(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("install");
     flags.string("firmware", "", "directory of the downloaded members");
@@ -373,6 +420,9 @@ pub fn install(args: &[String]) -> Result<()> {
     } else {
         img_path(fw.device_tree)
     };
+    if let Some(want) = fw.device_tree_sha384 {
+        verify_device_tree(&tree_path, want).map_err(|err| err.wrap("device tree"))?;
+    }
     install_registry(root, &tree_path).map_err(|err| err.wrap("registry"))?;
 
     step("data");
@@ -441,10 +491,11 @@ mod tests {
         assert!(firmware_for("Unknown1,1").is_none());
 
         // iPhone X (D22AP): iOS 16.5 (20F66), the Galaxy A56 target. Its pins came from the IPSW's
-        // ZIP directory (2026-12-15); the device tree's SHA-384 is Apple's BuildManifest d22ap
-        // identity digest, checked against the fetched member. The images are plain dmgs (no AEA);
-        // the OS member is stored, the SystemOS member is deflate-compressed. 16.5 still loads the
-        // System volume's dyld cache: the cryptex is extracted for its RSR content only.
+        // ZIP directory (2026-12-15); the device tree also carries Apple's BuildManifest d22ap
+        // digest, which `install` checks the staged member against
+        // (test_a56_device_tree_pin_is_the_buildmanifest_record). The images are plain dmgs (no
+        // AEA); the OS member is stored, the SystemOS member is deflate-compressed. 16.5 still
+        // loads the System volume's dyld cache: the cryptex is extracted for its RSR content only.
         let a56 = firmware_for("iPhone10,3").unwrap();
         assert_eq!(a56.ipsw_size, 6_165_698_198);
         assert_eq!(a56.system_image, "096-04088-077.dmg");
@@ -480,5 +531,62 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err.to_string(), "no firmware known for NoSuch1,1");
+    }
+
+    /// Apple's record of the 20F66 d22ap device tree, copied from the restore file's
+    /// BuildManifest.plist (docs/a56.md re-derives it from that file).
+    const D22AP_MANIFEST: &str = include_str!("../testdata/20F66-d22ap-devicetree.sha384");
+
+    /// (member path, unpacked size, SHA-384) from the checked-in BuildManifest record.
+    fn d22ap_manifest_record() -> (&'static str, u64, &'static str) {
+        let line =
+            D22AP_MANIFEST.lines().find(|line| !line.trim_start().starts_with('#') && !line.trim().is_empty()).unwrap();
+        let mut cols = line.split_whitespace();
+        let path = cols.next().unwrap();
+        let size = cols.next().unwrap().parse::<u64>().unwrap();
+        let digest = cols.next().unwrap();
+        assert!(cols.next().is_none(), "one record per line: {line}");
+        (path, size, digest)
+    }
+
+    #[test]
+    fn test_a56_device_tree_pin_is_the_buildmanifest_record() {
+        let (record_path, record_size, record_digest) = d22ap_manifest_record();
+        let a56 = firmware_for("iPhone10,3").unwrap();
+        assert_eq!(a56.device_tree_sha384, Some(record_digest));
+        assert_eq!(a56.device_tree_size, record_size);
+        assert_eq!(format!("{DEVICE_TREE_DIR}{}", a56.device_tree), record_path);
+        // The sets whose members are pinned by the IPSW's ZIP directory alone carry no digest.
+        assert_eq!(firmware_for(PHONE_DEVICE).unwrap().device_tree_sha384, None);
+        assert_eq!(firmware_for(PHONE_V54_DEVICE).unwrap().device_tree_sha384, None);
+    }
+
+    #[test]
+    fn test_file_sha384_is_sha_384() {
+        // NIST's SHA-384 of "abc": the hasher must be SHA-384, not SHA-256 or a CRC.
+        let dir = crate::util::testutil::TempDir::new();
+        let file = dir.join("abc");
+        write_file(&file, b"abc", 0o600).unwrap();
+        assert_eq!(
+            file_sha384(&file).unwrap(),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+    }
+
+    #[test]
+    fn test_device_tree_check_rejects_a_mismatched_member() {
+        let dir = crate::util::testutil::TempDir::new();
+        let tree = dir.join("DeviceTree.d22ap.im4p");
+        write_file(&tree, b"not the d22ap device tree", 0o600).unwrap();
+        let (_, _, want) = d22ap_manifest_record();
+        let err = verify_device_tree(&tree, want).unwrap_err().to_string();
+        assert!(err.contains("SHA-384") && err.contains(want), "{err}");
+        // The same bytes pass against their own digest, so it is the comparison rejecting them.
+        let own = file_sha384(&tree).unwrap();
+        assert_eq!(own.len(), 96);
+        verify_device_tree(&tree, &own).unwrap();
+        // A truncated member (a cut-off download) fails the same way.
+        write_file(&tree, &vec![0u8; 100], 0o600).unwrap();
+        assert!(verify_device_tree(&tree, &own).is_err());
     }
 }

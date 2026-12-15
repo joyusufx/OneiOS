@@ -1,0 +1,6 @@
+# Apple's BuildManifest.plist of iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw (ProductBuildVersion
+# 20F66), identity d22ap "Customer Erase Install (IPSW)". The "Customer Upgrade Install (IPSW)"
+# identity records the same digest. Extracted 2026-12-15; docs/a56.md has the command that
+# re-derives it from the restore file.
+#   member-in-the-IPSW            unpacked-size  sha-384 of the member
+Firmware/all_flash/DeviceTree.d22ap.im4p 33694 d1449ee019ffc3cc6aa7e547ed32b7c43e06384b164616c483940788c7a17ca21e1bf4a3ddc164882d7426334b06365f
