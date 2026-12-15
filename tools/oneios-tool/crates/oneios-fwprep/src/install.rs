@@ -263,7 +263,6 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Make a root ikernel boots out of the downloaded members (or a local IPSW), in `root`.
 /// The SHA-384 of a file as lowercase hex: the digest form Apple's `BuildManifest.plist` records.
 pub fn file_sha384(path: &Path) -> Result<String> {
     let mut file = File::open(path).map_err(path_err("open", path))?;
@@ -289,6 +288,7 @@ pub fn verify_device_tree(path: &Path, want: &str) -> Result<()> {
     Ok(())
 }
 
+/// Make a root ikernel boots out of the downloaded members (or a local IPSW), in `root`.
 pub fn install(args: &[String]) -> Result<()> {
     let mut flags = FlagSet::new("install");
     flags.string("firmware", "", "directory of the downloaded members");
