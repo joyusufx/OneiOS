@@ -32,6 +32,14 @@ if [ "${1:-}" = --test ]; then
   exit 0
 fi
 STAGE=${1:?usage: runtime/build.sh STAGE | --test}
+# The Xclipse 540's 3D renderer (docs/gpu.md, runtime/xnuhost/amdgpu/README.md): when the reference checkout is
+# there (external/virglrenderer, scripts/setup/get-references.sh virglrenderer), build the renderer and link it
+# in; without it xnuhost stays on the 2d path, which is why the A56's early packages rendered no Metal.
+if [ -d "$ROOT/external/virglrenderer" ]; then
+  "$ROOT/runtime/xnuhost/amdgpu/build-amdgpu-android.sh"
+  export AMDGPU_RENDERER_LIBS="build/android/liboneios-amdgpu.a build/android/libdrm_amdgpu.a"
+  export AMDGPU_RENDERER_CPPFLAGS="-I$ROOT/external/libdrm -I$ROOT/external/libdrm/amdgpu -I$ROOT/external/libdrm/include/drm -I$ROOT/external/virglrenderer/src/drm/drm-uapi"
+fi
 make -s -C "$ROOT/runtime/xnuhost" NDK="$NDK" build/android/xnuhost
 mkdir -p "$STAGE/bin"
 "$STRIP" -o "$STAGE/bin/xnuhost" "$ROOT/runtime/xnuhost/build/android/xnuhost"

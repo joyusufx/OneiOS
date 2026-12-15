@@ -11,7 +11,8 @@ phone's xnuhost of 2026-11-16 (sha256 `1aa5b6e9…`, the one with `--selftest-xc
 | `patches/OneiOS-AMDGPU-renderer-Android.patch` | the virglrenderer changes for Android: `src/drm/drm_context.c/.h` and the renderer |
 | `patches/OneiOS-AMDGPU-response-pool.patch` | the response pool shared with `../src/gpu_pool.c` |
 | `build-amdgpu-android.ps1` | how the archive was built on Windows (NDK 27.2, `aarch64-linux-android30`): compiles `amdgpu_renderer.c` against a virgl-android checkout and libdrm 2.4.133 into `liboneios-amdgpu.a`. Kept as the record of the build; paths are the Codex session's (`work/virgl-android`, `work/libdrm-2.4.133`). The virgl-android checkout and libdrm are not vendored here |
-| `build-xnuhost-amdgpu.ps1` | the matching xnuhost build (Windows) |
+| `build-amdgpu-android.sh` | the same build on Linux and macOS (2026-12-15): takes `external/virglrenderer` at the pin (`scripts/setup/get-references.sh virglrenderer`; the pin already carries the OneiOS renderer changes, the patches above apply to older checkouts), fetches libdrm 2.4.133 from the release tarball into `external/libdrm` when it is not there, and writes `build/android/liboneios-amdgpu.a` and `build/android/libdrm_amdgpu.a`. Called by `runtime/build.sh` (which links them into xnuhost whenever `external/virglrenderer` exists), and runnable by hand |
+| `build-xnuhost-amdgpu.ps1` | the matching xnuhost build (Windows); on Linux and macOS `runtime/build.sh` is the path |
 
 In xnuhost (`runtime/xnuhost`):
 
@@ -38,3 +39,9 @@ Not done: a Vulkan driver for iOS (Darwin) that speaks this protocol, the part T
 Darwin, and is not here.
 
 Not checked: whether the files here still build. The phone's 2026-11-21 sessions use `--gpu 2d`.
+
+Update 2026-12-15: they build again — on Linux, without Windows. `runtime/xnuhost/amdgpu/build-amdgpu-android.sh`
+compiled the pinned checkout's renderer and libdrm 2.4.133 with NDK r28b and `runtime/build.sh` linked both into a
+12,203,040-byte `xnuhost` whose strings carry the `--selftest-xclipse` lines (the package `oneios-runtime-0.1.8-dev`);
+the archive symbols `amdgpu_renderer_create`, `amdgpu_renderer_set_response_pool` and `amdgpu_device_initialize2`
+were checked with `nm`. The phone has not run this build: on-device proof is still the next session's step.
